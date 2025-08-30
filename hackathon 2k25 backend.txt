@@ -1,0 +1,209 @@
+"""
+StudyMate Backend - Gradio + IBM Granite (watsonx.ai)
+
+Features:
+- Gradio UI that accepts a PDF upload and a question.
+- Extracts text from the PDF (PyMuPDF / fitz).
+- Builds embeddings with sentence-transformers and stores them in a FAISS index (in-memory).
+- Retrieves relevant chunks (RAG) and calls IBM watsonx.ai (Granite) for answer generation via the watsonx.ai Python SDK.
+
+Notes / TODOs:
+- Replace WATSONX_API_URL and WATSONX_API_KEY with your IBM watsonx.ai credentials.
+- This is a simple, local demo. For production, persist your vector DB (FAISS), add rate-limiting, request validation,
+  and secure handling of API keys.
+
+References:
+- IBM Granite / watsonx.ai docs: https://www.ibm.com/granite and watsonx SDK docs.
+"""
+
+import os
+import tempfile
+import gradio as gr
+import fitz  # PyMuPDF
+import faiss
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from ibm_watsonx_ai.foundation_models import inference as wm_inference
+from ibm_watsonx_ai import ApiClient
+
+# ----------------- CONFIG -----------------
+# Set these environment variables or replace below
+WATSONX_API_KEY = os.environ.get('WATSONX_API_KEY', '')  # set your watsonx.ai API key
+WATSONX_REGION = os.environ.get('WATSONX_REGION', 'us-south')  # example region
+WATSONX_URL = os.environ.get('WATSONX_URL', 'https://api.us-south.watsonx.ai')
+MODEL_ID = os.environ.get('WATSONX_MODEL', 'ibm/granite-3.3')  # change to your preferred Granite model or deployment
+
+# Embedding model
+EMBED_MODEL_NAME = 'all-MiniLM-L6-v2'
+EMBED_DIM = 384  # embedding dimension for all-MiniLM-L6-v2
+
+# RAG settings
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 150
+TOP_K = 4
+
+# ----------------- HELPERS -----------------
+
+embedder = SentenceTransformer(EMBED_MODEL_NAME)
+
+def extract_text_from_pdf(pdf_path):
+    doc = fitz.open(pdf_path)
+    texts = []
+    for page in doc:
+        texts.append(page.get_text("text"))
+    return "\n".join(texts)
+
+
+def chunk_text(text, size=CHUNK_SIZE, overlap=CHUNK_OVERLAP):
+    tokens = text.split()
+    chunks = []
+    i = 0
+    while i < len(tokens):
+        chunk = tokens[i:i+size]
+        chunks.append(' '.join(chunk))
+        i += size - overlap
+    return chunks
+
+
+class SimpleVectorStore:
+    def __init__(self, dim):
+        self.dim = dim
+        self.index = faiss.IndexFlatL2(dim)
+        self.texts = []
+
+    def add_texts(self, texts):
+        embs = embedder.encode(texts, convert_to_numpy=True)
+        if embs.ndim == 1:
+            embs = np.expand_dims(embs, axis=0)
+        self.index.add(embs.astype('float32'))
+        self.texts.extend(texts)
+
+    def search(self, query, k=TOP_K):
+        q_emb = embedder.encode([query], convert_to_numpy=True).astype('float32')
+        D, I = self.index.search(q_emb, k)
+        results = []
+        for idx in I[0]:
+            if idx < len(self.texts):
+                results.append(self.texts[idx])
+        return results
+
+
+# ----------------- Watsonx (IBM Granite) SETUP -----------------
+
+def create_watsonx_client(api_key=WATSONX_API_KEY, url=WATSONX_URL, region=WATSONX_REGION):
+    if not api_key:
+        raise ValueError("Set WATSONX_API_KEY environment variable with your watsonx.ai API key.")
+    # ApiClient will use the api_key via headers; the exact SDK init may vary — consult IBM docs if needed.
+    api_client = ApiClient(api_key=api_key, url=url)
+    return api_client
+
+
+def ask_watsonx_question(client, model_id, prompt, max_tokens=512, temperature=0.2):
+    # Using ModelInference from ibm_watsonx_ai.foundation_models.inference
+    mi = wm_inference.ModelInference(model_id=model_id, api_client=client)
+    params = {
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    response = mi.generate(prompt=prompt, params=params)
+    # The SDK returns a structured response; extract generated text depending on SDK version
+    # Fallback: try to get response['generated_text'] or join choices
+    text = ''
+    try:
+        # Newer SDKs: response.generations[0].text or similar
+        gens = getattr(response, 'generations', None)
+        if gens:
+            text = gens[0].text
+        else:
+            # try dict-like
+            text = response.get('generated_text') or response.get('text') or str(response)
+    except Exception:
+        text = str(response)
+    return text
+
+
+# ----------------- APP LOGIC -----------------
+
+vector_store = SimpleVectorStore(EMBED_DIM)
+watsonx_client = None
+
+
+def initialize_watsonx():
+    global watsonx_client
+    if watsonx_client is None:
+        watsonx_client = create_watsonx_client()
+
+
+def process_pdf_and_index(file_obj):
+    # file_obj is a tempfile-like object (e.g., from Gradio)
+    with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp:
+        tmp.write(file_obj.read())
+        tmp_path = tmp.name
+    text = extract_text_from_pdf(tmp_path)
+    chunks = chunk_text(text)
+    vector_store.add_texts(chunks)
+    return len(chunks)
+
+
+def answer_question(question, uploaded_pdf=None):
+    """
+    If uploaded_pdf provided, index it (append to vector store). Then retrieve relevant chunks and call Granite.
+    Returns: answer text and source snippets.
+    """
+    try:
+        initialize_watsonx()
+    except Exception as e:
+        return f"Error initializing watsonx client: {e}", ''
+
+    if uploaded_pdf is not None:
+        try:
+            n = process_pdf_and_index(uploaded_pdf)
+        except Exception as e:
+            return f"Error processing PDF: {e}", ''
+
+    # Retrieve relevant chunks
+    snippets = vector_store.search(question, k=TOP_K)
+    context = "\n\n---\n\n".join(snippets)
+
+    # Build prompt for Granite
+    prompt = f"You are an expert tutor. Use the following document excerpts to answer the user's question concisely and clearly. If the answer is not in the excerpts, say you don't know and suggest next steps.\n\nContext:\n{context}\n\nQuestion: {question}\n\nAnswer:"
+
+    try:
+        answer = ask_watsonx_question(watsonx_client, MODEL_ID, prompt)
+    except Exception as e:
+        return f"Error calling watsonx model: {e}", ""
+
+    source = '\n\n'.join(snippets[:2]) if snippets else ''
+    return answer, source
+
+
+# ----------------- GRADIO UI -----------------
+
+def gradio_interface():
+    with gr.Blocks(title='StudyMate — PDF Q&A (Gradio + Granite)') as demo:
+        gr.Markdown("# StudyMate — AI PDF Q&A\nUpload a PDF and ask a question. Uses FAISS for retrieval and IBM Granite for generation.")
+        with gr.Row():
+            pdf = gr.File(label='Upload PDF (optional)', file_count='single', type='file')
+            question = gr.Textbox(label='Your question', placeholder='e.g., Explain theorem 2 in simple terms')
+        with gr.Row():
+            ask_btn = gr.Button('Ask')
+        answer_out = gr.Textbox(label='Answer', interactive=False)
+        source_out = gr.Textbox(label='Source snippets', interactive=False)
+
+        def on_ask(pdf_file, q):
+            f = None
+            if pdf_file is not None:
+                # Gradio returns a dict with 'name' key
+                f = open(pdf_file.name, 'rb')
+            ans, src = answer_question(q, uploaded_pdf=f)
+            if f: f.close()
+            return ans, src
+
+        ask_btn.click(on_ask, inputs=[pdf, question], outputs=[answer_out, source_out])
+
+    return demo
+
+
+if __name__ == '__main__':
+    app = gradio_interface()
+    app.launch(server_name='0.0.0.0', server_port=7860, share=False)

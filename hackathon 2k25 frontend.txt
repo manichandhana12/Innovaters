@@ -1,0 +1,224 @@
+<!--
+StudyMate AI - Frontend (HTML + CSS + minimal JS)
+This is a single-file frontend for a basic Study Mate: an AI-powered PDF Q&A system.
+
+Notes:
+- This frontend expects a backend (Gradio/Python) to be running and accepting POST requests at /api/ask
+  (or you can embed a hosted Gradio app using the iframe element below).
+- The user mentioned IBM "Granide" model. This file assumes you meant IBM Granite (IBM's Granite family of models).
+- The backend should handle: PDF text extraction, chunking/indexing (RAG), and calling the IBM Granite model to answer.
+
+How to use:
+1. Host a Gradio app or other backend that exposes an API endpoint /api/ask
+   - The endpoint should accept multipart/form-data with fields: pdf (file, optional), question (string)
+   - It should return JSON: {"answer": "...", "source": "optional source text or url"}
+2. Open this HTML file in the browser and connect it to your backend URL (change API_URL below).
+
+This file intentionally keeps JavaScript minimal and focuses on HTML/CSS UI. Customize as needed.
+-->
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>StudyMate — AI PDF Q&amp;A</title>
+  <style>
+    :root{
+      --bg:#0f1724; /* dark navy */
+      --card:#0b1220;
+      --accent:#6ee7b7;
+      --muted:#94a3b8;
+      --glass: rgba(255,255,255,0.03);
+      --maxw:1100px;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial;
+    }
+    html,body{height:100%;margin:0;background:linear-gradient(180deg,#071021 0%,var(--bg) 100%);color:#e6eef6}
+    .container{max-width:var(--maxw);margin:36px auto;padding:28px}
+    header{display:flex;align-items:center;gap:18px}
+    .logo{width:54px;height:54px;border-radius:12px;background:linear-gradient(135deg,var(--accent),#60a5fa);display:flex;align-items:center;justify-content:center;font-weight:700;color:#022}
+    h1{margin:0;font-size:20px}
+    p.lead{margin:6px 0 0;color:var(--muted);font-size:13px}
+
+    .grid{display:grid;grid-template-columns:1fr 380px;gap:22px;margin-top:22px}
+    @media (max-width:980px){.grid{grid-template-columns:1fr}}
+
+    .card{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));border:1px solid rgba(255,255,255,0.03);padding:18px;border-radius:12px;box-shadow:0 6px 18px rgba(2,6,23,0.6)}
+
+    /* Left column */
+    .uploader{display:flex;flex-direction:column;gap:12px}
+    label.btn-upload{display:inline-flex;align-items:center;gap:10px;padding:12px;border-radius:10px;background:var(--glass);cursor:pointer;border:1px dashed rgba(255,255,255,0.03)}
+    label.btn-upload:hover{transform:translateY(-2px)}
+    input[type=file]{display:none}
+
+    .controls{display:flex;gap:10px;align-items:center}
+    .controls textarea{flex:1;resize:vertical;min-height:84px;border-radius:8px;padding:12px;background:transparent;border:1px solid rgba(255,255,255,0.03);color:inherit}
+    .controls button{padding:10px 14px;border-radius:10px;border:none;cursor:pointer;background:linear-gradient(90deg,var(--accent),#60a5fa);color:#042;font-weight:600}
+
+    .small{font-size:13px;color:var(--muted)}
+
+    /* Right column */
+    .right{display:flex;flex-direction:column;gap:12px}
+    .answer{min-height:160px;white-space:pre-wrap;padding:14px;border-radius:10px;background:rgba(0,0,0,0.25);border:1px solid rgba(255,255,255,0.02)}
+    .meta{display:flex;gap:8px;align-items:center;justify-content:space-between}
+    .footer{font-size:13px;color:var(--muted);margin-top:12px;text-align:center}
+
+    /* iframe embed */
+    .embed-frame{width:100%;height:420px;border-radius:10px;border:1px solid rgba(255,255,255,0.03);overflow:hidden}
+
+    /* subtle animations */
+    .pulse{animation:pulse 2.4s infinite}
+    @keyframes pulse{0%{opacity:1}50%{opacity:0.7}100%{opacity:1}}
+
+    /* tiny help */
+    .help{font-size:13px;color:var(--muted);margin-top:8px}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="logo">SM</div>
+      <div>
+        <h1>StudyMate — AI PDF Q&amp;A</h1>
+        <p class="lead">Upload a PDF, ask a question, and the AI (IBM Granite or similar) will answer from the document.</p>
+      </div>
+    </header>
+
+    <div class="grid">
+      <main class="card">
+        <section class="uploader">
+          <div>
+            <label class="btn-upload" for="pdfInput">📄 Upload PDF (or drag & drop)</label>
+            <input id="pdfInput" type="file" accept="application/pdf" />
+            <div class="help">Tip: you can upload lecture notes, slides, or eBooks. Backend should extract text and run RAG.</div>
+          </div>
+
+          <div style="margin-top:8px">
+            <label class="small">Ask a question about the PDF</label>
+            <div class="controls">
+              <textarea id="question" placeholder="e.g. Explain the proof of theorem 2 in simple terms"></textarea>
+              <button id="askBtn">Ask</button>
+            </div>
+            <div class="help">If no PDF is uploaded, the backend can answer from a default knowledge base if available.</div>
+          </div>
+
+          <div style="display:flex;gap:10px;margin-top:12px;align-items:center">
+            <label class="small">Model:</label>
+            <div class="small">IBM Granite (recommended) <span style="opacity:0.7">•</span> Retrieval-Augmented Generation (RAG) backend</div>
+          </div>
+
+          <div class="help">This frontend sends the PDF + question to your Gradio backend. See the placeholder Gradio embed on the right.</div>
+        </section>
+
+        <section style="margin-top:18px">
+          <div class="small">Developer notes</div>
+          <ul class="small" style="margin:10px 0 0 18px">
+            <li>The backend should perform PDF->text extraction and chunking (e.g., with PyMuPDF or pdfminer).</li>
+            <li>Use a vector DB (Faiss, Milvus, or Pinecone) for RAG and call the Granite model for generation.</li>
+            <li>Return JSON: {"answer":"...","source":"optional"} — the UI will display it.</li>
+          </ul>
+        </section>
+      </main>
+
+      <aside class="right">
+        <div class="card">
+          <div class="meta">
+            <div style="font-weight:600">Answer</div>
+            <div id="status" class="small">idle</div>
+          </div>
+          <div id="answer" class="answer">Your answer will appear here after you ask a question.</div>
+          <div style="margin-top:10px;display:flex;gap:8px">
+            <button id="copyBtn" class="small">Copy</button>
+            <button id="clearBtn" class="small">Clear</button>
+            <div style="flex:1"></div>
+            <button id="openGradio" class="small">Open Gradio App</button>
+          </div>
+          <div id="source" class="small" style="margin-top:8px;color:var(--muted)"></div>
+        </div>
+
+        <div class="card">
+          <div style="font-weight:600;margin-bottom:8px">Gradio app (example)</div>
+          <!-- If you host a Gradio app, you can embed it here. Update the src to your Gradio host. -->
+          <iframe id="gradioFrame" class="embed-frame" src="http://localhost:7860/" title="Gradio app"></iframe>
+          <div class="help">If your Gradio server runs on a different host/port, update the iframe src or open the app in a new tab.
+          </div>
+        </div>
+
+        <div class="footer">Made with 💡 • Connect this frontend to a Gradio/Python backend that calls IBM Granite.</div>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    // Minimal JS to POST file + question to a backend (e.g., your Gradio app exposing /api/ask)
+    const API_URL = '/api/ask'; // change this to your backend endpoint
+
+    const pdfInput = document.getElementById('pdfInput');
+    const askBtn = document.getElementById('askBtn');
+    const questionEl = document.getElementById('question');
+    const statusEl = document.getElementById('status');
+    const answerEl = document.getElementById('answer');
+    const sourceEl = document.getElementById('source');
+    const copyBtn = document.getElementById('copyBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const openGradio = document.getElementById('openGradio');
+
+    askBtn.addEventListener('click', async ()=>{
+      const question = questionEl.value.trim();
+      if(!question){alert('Please type a question.');return}
+
+      statusEl.textContent = 'sending...';
+      answerEl.textContent = '';
+      sourceEl.textContent = '';
+
+      try{
+        const form = new FormData();
+        form.append('question', question);
+        if(pdfInput.files.length>0){form.append('pdf', pdfInput.files[0]);}
+
+        const res = await fetch(API_URL, {method:'POST', body: form});
+        if(!res.ok){
+          const txt = await res.text();
+          throw new Error('Server error: '+txt);
+        }
+        const data = await res.json();
+        answerEl.textContent = data.answer || 'No answer returned.';
+        if(data.source) sourceEl.textContent = 'Source: ' + data.source;
+        statusEl.textContent = 'done';
+      }catch(err){
+        statusEl.textContent = 'error';
+        answerEl.textContent = 'Error: ' + err.message;
+      }
+    });
+
+    copyBtn.addEventListener('click', ()=>{
+      navigator.clipboard?.writeText(answerEl.textContent || '')
+        .then(()=>alert('Copied to clipboard'))
+        .catch(()=>alert('Copy failed'));
+    });
+
+    clearBtn.addEventListener('click', ()=>{answerEl.textContent='';sourceEl.textContent='';statusEl.textContent='idle';questionEl.value='';pdfInput.value='';});
+
+    openGradio.addEventListener('click', ()=>{
+      // open the iframe src in a new tab
+      const src = document.getElementById('gradioFrame').src || 'http://localhost:7860/';
+      window.open(src, '_blank');
+    });
+
+    // support drag & drop for pdfInput
+    const dropArea = document.querySelector('label.btn-upload');
+    dropArea.addEventListener('dragover', (e)=>{e.preventDefault();dropArea.classList.add('pulse')});
+    dropArea.addEventListener('dragleave', ()=>{dropArea.classList.remove('pulse')});
+    dropArea.addEventListener('drop', (e)=>{
+      e.preventDefault();dropArea.classList.remove('pulse');
+      const f = e.dataTransfer.files[0];
+      if(f && f.type === 'application/pdf'){
+        pdfInput.files = e.dataTransfer.files;
+      } else alert('Please drop a PDF file.');
+    });
+
+    // wire the visible label to the hidden file input click
+    dropArea.addEventListener('click', ()=>pdfInput.click());
+  </script>
+</body>
+</html>
